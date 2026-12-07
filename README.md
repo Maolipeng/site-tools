@@ -293,6 +293,7 @@ sitectl import --input FILE [--force] [--dry-run]
 sitectl logs DOMAIN [--access|--error|--pm2|--systemd] [--lines N]
 sitectl healthcheck DOMAIN [--path PATH] [--timeout N] [--skip-local] [--skip-remote]
 sitectl doctor
+sitectl interactive
 sitectl cert-info DOMAIN
 sitectl cert-expiring [--days N]
 sitectl cert-warn [--days N]
@@ -738,7 +739,8 @@ sitectl remove app.example.com --dry-run
 补充说明：
 
 - 会删除 `sites-enabled` 软链和 `sites-available` 配置
-- `node` 会尝试删除 PM2 进程，`systemd` 会尝试停止服务
+- Nginx 校验和重载成功后，才会清理 PM2 进程或停止 systemd 服务
+- 删除失败时会尝试恢复 Nginx 配置和受影响的进程
 - 不会删除业务目录、Let's Encrypt 证书文件或手动证书文件
 
 ### `list`
@@ -781,7 +783,7 @@ sitectl status app.example.com
 
 ### `reload`
 
-用途：执行 `nginx -t` 校验并重载 Nginx。
+使用同一份主配置执行 `nginx -t` 和 `nginx -s reload`。Nginx 未运行或重载命令失败时，返回非零退出码。
 
 关键参数：
 
@@ -796,6 +798,10 @@ sitectl reload
 ```bash
 sitectl reload --dry-run
 ```
+
+### `interactive`
+
+运行 `sitectl interactive` 打开终端菜单。删除站点时先展示预览，输入 `y` 确认后才执行。
 
 ### `renew`
 
@@ -1245,8 +1251,8 @@ macOS 默认：
 - `SITECTL_NGINX_AVAILABLE_DIR`
 - `SITECTL_NGINX_ENABLED_DIR`
 - `SITECTL_NGINX_SNIPPETS_DIR`
-- `SITECTL_NGINX_MAIN_CONFIG`
-- `SITECTL_STATE_FILE`
+- `SITECTL_NGINX_MAIN_CONFIG` 指定校验和重载使用的 Nginx 主配置。配置中的 PID 路径需要与运行中的 Nginx 实例一致。
+- `SITECTL_STATE_FILE` 指定本地状态文件。站点变更、续期和重载通过同目录的 `<状态文件名>.lock` 串行执行。管理同一批站点的命令应使用同一路径。
 - `SITECTL_CERT_LIVE_DIR`
 - `SITECTL_LOG_DIR`
 
@@ -1289,7 +1295,7 @@ zsh /Users/maolipeng/site-tools/scripts/switch_443_to_tailscale.sh
 
 ## 注意事项
 
-- `create` / `update` / `rollback` / `import` / `renew` / `cert-replace` 都会在真正 reload 前先执行 `nginx -t`
+- 站点变更和证书续期在重载 Nginx 前会先执行 `nginx -t`
 - 如果 `nginx -t` 失败，操作会停止并保留清晰错误信息
 - `create` / `update` 在关键步骤失败时会尝试回滚 Nginx 配置和运行态
 - `manual` 模式下请自行管理证书轮换

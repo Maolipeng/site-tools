@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 
-from sitectl.exceptions import CommandExecutionError, ValidationError
+from sitectl.exceptions import ValidationError
 from sitectl.services.system_service import SystemService
 
 
@@ -67,6 +67,20 @@ class PM2Service:
             return False
         return any(item.get("name") == pm2_name for item in processes if isinstance(item, dict))
 
+    def process_status(self, pm2_name: str) -> str | None:
+        completed = self.system_service.run(["pm2", "jlist"])
+        try:
+            processes = json.loads(completed.stdout)
+        except json.JSONDecodeError as exc:
+            raise ValidationError(f"Could not read PM2 process status for {pm2_name}: {exc}") from exc
+        if not isinstance(processes, list):
+            raise ValidationError(f"Unexpected PM2 process list when checking {pm2_name}")
+        for process in processes:
+            if isinstance(process, dict) and process.get("name") == pm2_name:
+                environment = process.get("pm2_env")
+                return str(environment.get("status", "unknown")) if isinstance(environment, dict) else "unknown"
+        return None
+
     def start_or_restart(self, pm2_name: str, root: Path, port: int) -> None:
         env = os.environ.copy()
         env["PORT"] = str(port)
@@ -82,3 +96,6 @@ class PM2Service:
 
     def delete_process(self, pm2_name: str) -> None:
         self.system_service.run(["pm2", "delete", pm2_name])
+
+    def stop_process(self, pm2_name: str) -> None:
+        self.system_service.run(["pm2", "stop", pm2_name])

@@ -105,6 +105,10 @@ class NginxSiteSnapshot:
     config_content: str | None
     enabled_exists: bool
     enabled_target: str | None
+    config_target: str | None = None
+    config_mode: int | None = None
+    enabled_content: bytes | None = None
+    enabled_mode: int | None = None
 
 
 @dataclass(slots=True)

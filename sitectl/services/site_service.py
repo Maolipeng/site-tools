@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from functools import wraps
+from inspect import signature
 from pathlib import Path
+from threading import local
+from typing import Concatenate, ParamSpec, TypeVar
 
 from sitectl.config import SiteCtlConfig
 from sitectl.exceptions import (
@@ -24,11 +28,34 @@ from sitectl.services.nginx_service import NginxService
 from sitectl.services.pm2_service import PM2Service
 from sitectl.services.status_service import StatusService
 from sitectl.services.systemd_service import SystemdService
-from sitectl.utils import atomic_write_json, load_json
+from sitectl.utils import atomic_write_json, load_json, state_lock
 from sitectl.validators import validate_aliases, validate_create_options, validate_domain, validate_ssl_mode, validate_upstream_host
 
 
 LOGGER = get_logger(__name__)
+P = ParamSpec("P")
+T = TypeVar("T")
+
+
+def serialize_changes(
+    operation: Callable[Concatenate[SiteService, P], T],
+) -> Callable[Concatenate[SiteService, P], T]:
+    parameters = signature(operation)
+
+    @wraps(operation)
+    def run(self: SiteService, /, *args: P.args, **kwargs: P.kwargs) -> T:
+        # Certificate replacement delegates to update_site under the same lock.
+        if getattr(self._changes, "locked", False) or parameters.bind(self, *args, **kwargs).arguments.get("dry_run"):
+            return operation(self, *args, **kwargs)
+
+        with state_lock(self.config.state_file):
+            self._changes.locked = True
+            try:
+                return operation(self, *args, **kwargs)
+            finally:
+                self._changes.locked = False
+
+    return run
 
 
 class SiteService:
@@ -55,6 +82,7 @@ class SiteService:
         self.systemd_service = systemd_service
         self.healthcheck_service = healthcheck_service
         self.certificate_service = certificate_service
+        self._changes = local()
 
     def _load_records(self) -> list[SiteRecord]:
         try:
@@ -69,7 +97,10 @@ class SiteService:
         return [SiteRecord.from_dict(item) for item in sites if isinstance(item, dict)]
 
     def _save_records(self, records: list[SiteRecord]) -> None:
-        atomic_write_json(self.config.state_file, {"sites": [record.to_dict() for record in records]})
+        try:
+            atomic_write_json(self.config.state_file, {"sites": [record.to_dict() for record in records]})
+        except OSError as exc:
+            raise StateError(f"Could not write state file {self.config.state_file}: {exc}") from exc
 
     def _find_record(self, domain: str) -> SiteRecord | None:
         normalized = validate_domain(domain)
@@ -331,6 +362,7 @@ class SiteService:
             if item.level in {"warning", "critical"}:
                 LOGGER.warning("IPv6 HTTPS advice for %s: %s", record.domain, item.detail)
 
+    @serialize_changes
     def create_site(
         self,
         *,
@@ -423,6 +455,7 @@ class SiteService:
             )
             raise
 
+    @serialize_changes
     def update_site(
         self,
         *,
@@ -493,7 +526,7 @@ class SiteService:
         try:
             if record.type is SiteType.NODE and record.root and record.pm2_name and record.port is not None:
                 root_path = Path(record.root)
-                self.pm2_service.npm_install(root_path)
+                self.pm2_service.install_dependencies(root_path)
                 self.pm2_service.build_if_present(root_path)
                 self.pm2_service.start_or_restart(record.pm2_name, root_path, record.port)
                 if existing_record.type is SiteType.NODE and existing_record.pm2_name == record.pm2_name:
@@ -552,11 +585,14 @@ class SiteService:
             )
             raise
 
+    @serialize_changes
     def remove_site(self, domain: str, dry_run: bool = False) -> str | OperationPreview:
         normalized_domain = validate_domain(domain)
-        record = self._find_record(normalized_domain)
+        records = self._load_records()
+        record = next((item for item in records if item.domain == normalized_domain), None)
 
-        config_exists = self.nginx_service.config_path(normalized_domain).exists()
+        config_path = self.nginx_service.config_path(normalized_domain)
+        config_exists = config_path.exists() or config_path.is_symlink()
         enabled_path = self.nginx_service.enabled_path(normalized_domain)
         enabled_exists = enabled_path.exists() or enabled_path.is_symlink()
         if not record and not config_exists and not enabled_exists:
@@ -568,33 +604,59 @@ class SiteService:
                 f"remove Nginx config {self.nginx_service.config_path(normalized_domain)} if it exists",
                 "run nginx -t",
                 "reload Nginx",
-                f"remove {normalized_domain} from local state file {self.config.state_file}",
             ]
             if record and record.type is SiteType.NODE and record.pm2_name:
-                actions.insert(0, f"delete PM2 process {record.pm2_name} if it exists")
+                actions.append(f"delete PM2 process {record.pm2_name} if it exists")
             if record and record.type is SiteType.SYSTEMD and record.service_name:
-                actions.insert(0, f"stop systemd service {record.service_name} if it exists")
+                actions.append(f"stop systemd service {record.service_name} if it is active")
+            if record:
+                actions.append(f"remove {normalized_domain} from local state file {self.config.state_file}")
             return self._render_preview(title=f"Remove site {normalized_domain}", actions=actions)
 
-        if record and record.type is SiteType.NODE and record.pm2_name:
-            try:
-                self.pm2_service.delete_process(record.pm2_name)
-            except CommandExecutionError as exc:
-                LOGGER.warning("Failed to delete PM2 process %s: %s", record.pm2_name, exc)
-        if record and record.type is SiteType.SYSTEMD and record.service_name:
-            try:
-                self.systemd_service.stop_service(record.service_name)
-            except CommandExecutionError as exc:
-                LOGGER.warning("Failed to stop systemd service %s: %s", record.service_name, exc)
+        snapshot = self.nginx_service.snapshot_site(normalized_domain)
+        reload_attempted = False
+        runtime_stop_attempted = False
+        pm2_status: str | None = None
+        try:
+            self.nginx_service.disable_site(normalized_domain)
+            self.nginx_service.remove_config(normalized_domain)
+            self.nginx_service.validate_nginx_config()
+            reload_attempted = True
+            self.nginx_service.reload_nginx(validate_first=False)
 
-        self.nginx_service.disable_site(normalized_domain)
-        self.nginx_service.remove_config(normalized_domain)
-        self.nginx_service.validate_nginx_config()
-        self.nginx_service.reload_nginx(validate_first=False)
+            if record and record.type is SiteType.NODE and record.pm2_name:
+                pm2_status = self.pm2_service.process_status(record.pm2_name)
+                runtime_stop_attempted = pm2_status is not None
+            elif record and record.type is SiteType.SYSTEMD and record.service_name:
+                runtime_stop_attempted = self.systemd_service.is_active(record.service_name, strict=True)
+            if runtime_stop_attempted:
+                self._stop_runtime_for_record(record)
 
-        if record:
-            remaining = [item for item in self._load_records() if item.domain != normalized_domain]
-            self._save_records(remaining)
+            if record:
+                self._save_records([item for item in records if item.domain != normalized_domain])
+        except (OSError, SiteCtlError) as exc:
+            if runtime_stop_attempted and record:
+                try:
+                    if record.type is SiteType.NODE and record.pm2_name:
+                        current_status = self.pm2_service.process_status(record.pm2_name)
+                        if current_status is None or (pm2_status == "online" and current_status != "online"):
+                            self._start_runtime_for_record(record)
+                            if pm2_status == "stopped":
+                                self.pm2_service.stop_process(record.pm2_name)
+                    elif record.service_name and not self.systemd_service.is_active(record.service_name, strict=True):
+                        self._start_runtime_for_record(record)
+                except (OSError, SiteCtlError) as rollback_error:
+                    LOGGER.error("Failed to restore runtime for %s: %s", normalized_domain, rollback_error)
+
+            try:
+                self.nginx_service.restore_snapshot(snapshot)
+                if reload_attempted:
+                    self.nginx_service.reload_nginx()
+            except SiteCtlError as rollback_error:
+                LOGGER.error("Failed to restore Nginx for %s: %s", normalized_domain, rollback_error)
+            if isinstance(exc, OSError):
+                raise SiteCtlError(f"Failed to remove {normalized_domain}: {exc}") from exc
+            raise
         return normalized_domain
 
     def list_sites(self) -> list[SiteListing]:
@@ -674,6 +736,7 @@ class SiteService:
             raise SiteNotFoundError(f"Site not found: {normalized_domain}")
         return self.certificate_service.verify_certificate_pair(record)
 
+    @serialize_changes
     def replace_manual_certificate(
         self,
         domain: str,
@@ -723,6 +786,7 @@ class SiteService:
             return str(target)
         return serialized
 
+    @serialize_changes
     def import_sites(self, input_path: str, *, force: bool = False, dry_run: bool = False) -> str | OperationPreview:
         payload = load_json(Path(input_path))
         raw_sites = payload.get("sites", [])
@@ -804,6 +868,7 @@ class SiteService:
         normalized_domain = validate_domain(domain)
         return self.nginx_service.list_backups(normalized_domain)
 
+    @serialize_changes
     def rollback_site(self, domain: str, backup_name: str, dry_run: bool = False) -> str | OperationPreview:
         normalized_domain = validate_domain(domain)
         normalized_backup = backup_name if backup_name.startswith(f"{normalized_domain}.bak.") else f"{normalized_domain}.bak.{backup_name}"
@@ -875,16 +940,17 @@ class SiteService:
                 LOGGER.warning("Rollback restore failed: %s", exc)
             raise
 
+    @serialize_changes
     def reload_nginx(self, dry_run: bool = False) -> str | OperationPreview:
         if dry_run:
             return self._render_preview(
                 title="Reload Nginx",
                 actions=["run nginx -t", "reload Nginx"],
             )
-        self.nginx_service.validate_nginx_config()
-        self.nginx_service.reload_nginx(validate_first=False)
+        self.nginx_service.reload_nginx()
         return "nginx"
 
+    @serialize_changes
     def renew_certificates(self, domain: str | None = None, dry_run: bool = False) -> str | OperationPreview:
         if domain:
             validate_domain(domain)

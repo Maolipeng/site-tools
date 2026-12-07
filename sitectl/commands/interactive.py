@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import sys
 
+from sitectl.exceptions import SiteCtlError
 from sitectl.models import OperationPreview
 from sitectl.services.site_service import SiteService
 
@@ -27,11 +29,19 @@ def _prompt_yes_no(text: str, default: bool = False) -> bool:
         print("Please answer y or n.")
 
 
-def _prompt_int(text: str, default: int | None = None) -> int | None:
-    raw = _prompt(text, str(default) if default is not None else None)
-    if not raw:
-        return default
-    return int(raw)
+def _prompt_int(text: str, default: int, *, maximum: int | None = None) -> int:
+    while True:
+        raw = _prompt(text, str(default))
+        try:
+            value = int(raw)
+        except ValueError:
+            value = 0
+        if value > 0 and (maximum is None or value <= maximum):
+            return value
+        if maximum is None:
+            print("Enter a positive integer.")
+        else:
+            print(f"Enter an integer from 1 to {maximum}.")
 
 
 def _print_preview(preview: OperationPreview) -> None:
@@ -56,7 +66,7 @@ def _create_site(site_service: SiteService) -> None:
     if site_type in {"node", "static"}:
         root = _prompt("Project/root path")
     if site_type in {"node", "proxy", "systemd"}:
-        port = _prompt_int("Port", 8080)
+        port = _prompt_int("Port", 8080, maximum=65535)
         upstream_host = _prompt("Upstream host", "127.0.0.1")
     if site_type == "node":
         pm2_name = _prompt("PM2 process name", domain.replace(".", "-"))
@@ -130,22 +140,22 @@ def _doctor(site_service: SiteService) -> None:
 
 def _remove(site_service: SiteService) -> None:
     domain = _prompt("Domain")
-    dry_run = _prompt_yes_no("Preview only?", False)
-    result = site_service.remove_site(domain, dry_run=dry_run)
-    if isinstance(result, OperationPreview):
-        _print_preview(result)
+    preview = site_service.remove_site(domain, dry_run=True)
+    _print_preview(preview)
+    if not _prompt_yes_no(f"Remove {domain}?", False):
         return
+    result = site_service.remove_site(domain)
     print(f"Removed site {result}")
 
 
 def _logs(site_service: SiteService) -> None:
     domain = _prompt("Domain")
     kind = _prompt("Log type (error/access/pm2/systemd)", "error")
-    lines = _prompt_int("Lines", 100) or 100
+    lines = _prompt_int("Lines", 100)
     result = site_service.get_logs(domain, kind, lines=lines)
     print(f"Source: {result.source}")
     if result.content:
-      print(result.content)
+        print(result.content)
 
 
 def _renew(site_service: SiteService) -> None:
@@ -196,7 +206,10 @@ def run(args: argparse.Namespace, site_service: SiteService) -> int:
             _, handler = action
             if handler is not None:
                 print()
-                handler(site_service)
+                try:
+                    handler(site_service)
+                except (OSError, SiteCtlError) as exc:
+                    print(f"Error: {exc}", file=sys.stderr)
     except KeyboardInterrupt:
         print("\nCancelled.")
         return 130

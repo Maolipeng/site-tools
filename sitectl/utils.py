@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import fcntl
 import json
 import re
 import socket
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -25,11 +28,31 @@ def render_template(template_text: str, context: dict[str, Any]) -> str:
 
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile("w", delete=False, dir=path.parent, encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, sort_keys=True)
-        handle.write("\n")
-        temp_path = Path(handle.name)
-    temp_path.replace(path)
+    temp_path = None
+    try:
+        with NamedTemporaryFile("w", delete=False, dir=path.parent, encoding="utf-8") as handle:
+            temp_path = Path(handle.name)
+            json.dump(payload, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        temp_path.replace(path)
+        temp_path = None
+    finally:
+        if temp_path is not None:
+            with suppress(OSError):
+                temp_path.unlink(missing_ok=True)
+
+
+@contextmanager
+def state_lock(state_file: Path) -> Iterator[None]:
+    path = state_file.with_name(f"{state_file.name}.lock")
+    with ExitStack() as stack:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            lock_file = stack.enter_context(path.open("a"))
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+        except OSError as exc:
+            raise StateError(f"Could not lock state file {state_file}: {exc}") from exc
+        yield
 
 
 def load_json(path: Path) -> dict[str, Any]:

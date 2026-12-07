@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from stat import S_IMODE
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -130,8 +131,7 @@ class NginxService:
 
     def remove_config(self, domain: str) -> None:
         config_path = self.config_path(domain)
-        if config_path.exists():
-            config_path.unlink()
+        config_path.unlink(missing_ok=True)
 
     def snapshot_site(self, domain: str) -> NginxSiteSnapshot:
         config_path = self.config_path(domain)
@@ -140,12 +140,19 @@ class NginxService:
         enabled_target: str | None = None
         if enabled_path.is_symlink():
             enabled_target = str(enabled_path.readlink())
+        config_target = str(config_path.readlink()) if config_path.is_symlink() else None
+        config_exists = config_path.exists()
+        enabled_regular_file = enabled_exists and enabled_target is None
         return NginxSiteSnapshot(
             domain=domain,
-            config_exists=config_path.exists(),
-            config_content=config_path.read_text(encoding="utf-8") if config_path.exists() else None,
+            config_exists=config_exists,
+            config_content=config_path.read_bytes().decode("utf-8") if config_exists else None,
             enabled_exists=enabled_exists,
             enabled_target=enabled_target,
+            config_target=config_target,
+            config_mode=S_IMODE(config_path.stat().st_mode) if config_exists and config_target is None else None,
+            enabled_content=enabled_path.read_bytes() if enabled_regular_file else None,
+            enabled_mode=S_IMODE(enabled_path.stat().st_mode) if enabled_regular_file else None,
         )
 
     def restore_snapshot(self, snapshot: NginxSiteSnapshot) -> None:
@@ -156,44 +163,56 @@ class NginxService:
             config_path.parent.mkdir(parents=True, exist_ok=True)
             enabled_path.parent.mkdir(parents=True, exist_ok=True)
 
-            if snapshot.config_exists and snapshot.config_content is not None:
+            if snapshot.config_target is not None:
+                if not config_path.is_symlink() or str(config_path.readlink()) != snapshot.config_target:
+                    config_path.unlink(missing_ok=True)
+                    config_path.symlink_to(snapshot.config_target)
+                elif snapshot.config_content is not None:
+                    config_path.write_text(snapshot.config_content, encoding="utf-8")
+            elif snapshot.config_exists and snapshot.config_content is not None:
+                if config_path.is_symlink():
+                    config_path.unlink()
                 config_path.write_text(snapshot.config_content, encoding="utf-8")
-            elif config_path.exists():
-                config_path.unlink()
+                if snapshot.config_mode is not None:
+                    config_path.chmod(snapshot.config_mode)
+            else:
+                config_path.unlink(missing_ok=True)
 
             if enabled_path.is_symlink() or enabled_path.exists():
                 enabled_path.unlink()
 
             if snapshot.enabled_exists and snapshot.enabled_target:
                 enabled_path.symlink_to(Path(snapshot.enabled_target))
+            elif snapshot.enabled_content is not None:
+                enabled_path.write_bytes(snapshot.enabled_content)
+                if snapshot.enabled_mode is not None:
+                    enabled_path.chmod(snapshot.enabled_mode)
         except OSError as exc:
             raise NginxConfigError(f"Failed to restore Nginx snapshot for {snapshot.domain}: {exc}") from exc
 
     def validate_nginx_config(self) -> None:
         try:
-            self.system_service.run(["nginx", "-t"])
+            self.system_service.run(["nginx", "-c", str(self.config.nginx_main_config.absolute()), "-t"])
         except CommandExecutionError as exc:
             raise NginxConfigError(str(exc)) from exc
 
     def _is_not_running_reload_error(self, exc: CommandExecutionError) -> bool:
         stderr = (exc.stderr or "").lower()
-        return "invalid pid number" in stderr or ("open() " in stderr and ".pid" in stderr)
+        return (
+            "invalid pid number" in stderr
+            or ("open() " in stderr and ".pid" in stderr and "no such file or directory" in stderr)
+            or ("kill(" in stderr and "no such process" in stderr)
+        )
 
     def reload_nginx(self, *, validate_first: bool = True) -> None:
         if validate_first:
             self.validate_nginx_config()
         try:
-            self.system_service.run(["systemctl", "reload", "nginx"])
-            return
-        except CommandExecutionError:
-            pass
-
-        try:
-            self.system_service.run(["nginx", "-s", "reload"])
+            self.system_service.run(["nginx", "-c", str(self.config.nginx_main_config.absolute()), "-s", "reload"])
         except CommandExecutionError as exc:
             if self._is_not_running_reload_error(exc):
-                return
-            raise NginxConfigError(str(exc)) from exc
+                raise NginxConfigError(f"Nginx is not running for {self.config.nginx_main_config} or its PID file is unavailable.\n{exc}") from exc
+            raise NginxConfigError(f"Nginx reload failed:\n{exc}") from exc
 
     def list_available_domains(self) -> list[str]:
         if not self.config.nginx_available_dir.exists():

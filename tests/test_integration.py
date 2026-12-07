@@ -5,15 +5,17 @@ import json
 import io
 import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 
 from sitectl.config import SiteCtlConfig
-from sitectl.exceptions import CommandExecutionError, NginxConfigError, SiteAlreadyExistsError, SiteCtlError
+from sitectl.exceptions import CommandExecutionError, NginxConfigError, SiteAlreadyExistsError, SiteCtlError, StateError
+from sitectl.models import NginxSiteSnapshot
 from sitectl.services.certbot_service import CertbotService
 from sitectl.services.certificate_service import CertificateService
 from sitectl.services.doctor_service import DoctorService
@@ -142,6 +144,9 @@ class SiteServiceIntegrationTestCase(unittest.TestCase):
             templates_dir=Path(__file__).resolve().parents[1] / "sitectl" / "templates",
         )
         self.system = FakeSystemService()
+        nginx = ["nginx", "-c", str(self.config.nginx_main_config)]
+        self.nginx_test = [*nginx, "-t"]
+        self.nginx_reload = [*nginx, "-s", "reload"]
         self.nginx_service = NginxService(self.config, self.system)
         self.certbot_service = CertbotService(self.system)
         self.pm2_service = PM2Service(self.system)
@@ -175,6 +180,22 @@ class SiteServiceIntegrationTestCase(unittest.TestCase):
         self.assertIn("sitectl interactive", stdout.getvalue())
         self.assertIn("Exiting.", stdout.getvalue())
 
+    def test_interactive_recovers_from_domain_and_port_errors(self) -> None:
+        responses = ["2", "bad domain", "4", "example.com", "", "abc", "65536", "8081", "",
+                     "", "ops@example.com", "", "", "", "yes", "0"]
+        with (
+            patch("builtins.input", side_effect=responses),
+            patch("sys.stdout", new_callable=io.StringIO) as stdout,
+            patch("sys.stderr", new_callable=io.StringIO) as stderr,
+        ):
+            exit_code = interactive_command.run(argparse.Namespace(), self.site_service)
+
+        self.assertEqual(exit_code, 0)
+        self.assertIn("Invalid domain", stderr.getvalue())
+        self.assertEqual(stdout.getvalue().count("Enter an integer from 1 to 65535."), 2)
+        self.assertIn("127.0.0.1:8081", stdout.getvalue())
+        self.assertFalse(self.config.state_file.parent.exists())
+
     def test_create_proxy_site_writes_config_state_and_invokes_services(self) -> None:
         record = self.site_service.create_site(
             domain="api.example.com",
@@ -203,8 +224,8 @@ class SiteServiceIntegrationTestCase(unittest.TestCase):
         self.assertIn("server_name api.example.com www.example.com;", config_path.read_text(encoding="utf-8"))
 
         commands = [entry["command"] for entry in self.system.commands]
-        self.assertIn(["nginx", "-t"], commands)
-        self.assertIn(["systemctl", "reload", "nginx"], commands)
+        self.assertIn(self.nginx_test, commands)
+        self.assertIn(self.nginx_reload, commands)
         self.assertIn(
             [
                 "certbot",
@@ -334,6 +355,16 @@ class SiteServiceIntegrationTestCase(unittest.TestCase):
         self.assertEqual(pm2_start["env"]["PORT"], "3000")
         self.assertIn("app-example", self.system.pm2_processes)
 
+        self.system.commands.clear()
+        updated = self.site_service.update_site(
+            domain="app.example.com", site_type=None, root=None, port=3100,
+            pm2_name=None, service_name=None, email=None,
+        )
+        self.assertEqual(updated.port, 3100)
+        self.assertEqual(self.system.commands[0]["command"], ["npm", "install"])
+        pm2_restart = next(entry for entry in self.system.commands if entry["command"][:2] == ["pm2", "restart"])
+        self.assertEqual(pm2_restart["env"]["PORT"], "3100")
+
     def test_create_node_site_uses_pnpm_when_lockfile_exists(self) -> None:
         app_root = Path(self.temp_dir.name) / "pnpm-node-app"
         self.system.available_commands.add("pnpm")
@@ -392,8 +423,123 @@ class SiteServiceIntegrationTestCase(unittest.TestCase):
         self.assertFalse((self.config.nginx_enabled_dir / "api.example.com").exists())
         state_payload = json.loads(self.config.state_file.read_text(encoding="utf-8"))
         self.assertEqual(state_payload["sites"], [])
-        self.assertGreaterEqual(commands.count(["nginx", "-t"]), 2)
-        self.assertGreaterEqual(commands.count(["systemctl", "reload", "nginx"]), 2)
+        self.assertGreaterEqual(commands.count(self.nginx_test), 2)
+        self.assertGreaterEqual(commands.count(self.nginx_reload), 2)
+
+    def test_remove_rolls_back_on_validation_reload_or_state_failure(self) -> None:
+        domain = "svc.example.com"
+        self.site_service.create_site(
+            domain=domain, site_type="systemd", root=None, port=9000,
+            pm2_name=None, service_name="svc-app", email="ops@example.com",
+        )
+        config_path = self.nginx_service.config_path(domain)
+        enabled_path = self.nginx_service.enabled_path(domain)
+        config_before = config_path.read_bytes()
+        symlink_before = enabled_path.readlink()
+        state_before = self.config.state_file.read_bytes()
+
+        for stage in ("validate", "reload", "save"):
+            with self.subTest(stage=stage):
+                self.system.commands.clear()
+                if stage == "save":
+                    target = patch("sitectl.services.site_service.atomic_write_json", side_effect=OSError("disk full"))
+                    expected_error = StateError
+                else:
+                    method = "validate_nginx_config" if stage == "validate" else "reload_nginx"
+                    target = patch.object(
+                        self.nginx_service, method, wraps=getattr(self.nginx_service, method),
+                        side_effect=[NginxConfigError(f"{stage} failed"), DEFAULT],
+                    )
+                    expected_error = NginxConfigError
+
+                with target, self.assertRaises(expected_error):
+                    self.site_service.remove_site(domain)
+
+                self.assertEqual(config_path.read_bytes(), config_before)
+                self.assertEqual(enabled_path.readlink(), symlink_before)
+                self.assertEqual(self.config.state_file.read_bytes(), state_before)
+                self.assertIn("svc-app", self.system.systemd_services)
+                commands = [entry["command"] for entry in self.system.commands]
+                if stage == "save":
+                    self.assertLess(commands.index(self.nginx_reload), commands.index(["systemctl", "stop", "svc-app"]))
+                    self.assertIn(["systemctl", "restart", "svc-app"], commands)
+                else:
+                    self.assertNotIn(["systemctl", "stop", "svc-app"], commands)
+
+    def test_interactive_remove_previews_and_requires_confirmation(self) -> None:
+        domain = "api.example.com"
+        self.site_service.create_site(
+            domain=domain, site_type="proxy", root=None, port=8080,
+            pm2_name=None, service_name=None, email="ops@example.com",
+        )
+        with (
+            patch("builtins.input", side_effect=["5", domain, "", "5", domain, "yes", "0"]),
+            patch("sys.stdout", new_callable=io.StringIO) as stdout,
+        ):
+            exit_code = interactive_command.run(argparse.Namespace(), self.site_service)
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(stdout.getvalue().count(f"DRY RUN: Remove site {domain}"), 2)
+        self.assertEqual(stdout.getvalue().count(f"Removed site {domain}"), 1)
+        self.assertIsNone(self.site_service.get_record(domain))
+
+    def test_remove_restores_unmanaged_regular_file_in_sites_enabled(self) -> None:
+        domain = "manual.example.com"
+        enabled_path = self.nginx_service.enabled_path(domain)
+        enabled_path.parent.mkdir()
+        enabled_path.write_bytes(b"server {}\r\n")
+        enabled_path.chmod(0o640)
+        self.system.fail_commands[tuple(self.nginx_test)] = "invalid configuration"
+
+        with self.assertRaises(NginxConfigError):
+            self.site_service.remove_site(domain)
+
+        self.assertFalse(enabled_path.is_symlink())
+        self.assertEqual(enabled_path.read_bytes(), b"server {}\r\n")
+        self.assertEqual(enabled_path.stat().st_mode & 0o777, 0o640)
+
+    def test_site_operations_hold_state_lock_until_failure_recovery_finishes(self) -> None:
+        lock_path = self.config.state_file.with_name("sites.json.lock")
+
+        def competing_process_is_blocked() -> bool:
+            probe = (
+                "import fcntl, sys\n"
+                "with open(sys.argv[1], 'a') as lock:\n"
+                "    try:\n"
+                "        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+                "    except BlockingIOError:\n"
+                "        print('locked')\n"
+            )
+            result = subprocess.run(
+                [sys.executable, "-c", probe, str(lock_path)],
+                check=True, capture_output=True, text=True, timeout=5,
+            )
+            return result.stdout.strip() == "locked"
+
+        domain = "api.example.com"
+        self.site_service.create_site(
+            domain=domain, site_type="proxy", root=None, port=8080,
+            pm2_name=None, service_name=None, email="ops@example.com",
+        )
+
+        def fail_save(_records: object) -> None:
+            self.assertTrue(competing_process_is_blocked())
+            raise StateError("state write failed")
+
+        restore_snapshot = self.nginx_service.restore_snapshot
+
+        def check_restore(snapshot: NginxSiteSnapshot) -> None:
+            self.assertTrue(competing_process_is_blocked())
+            restore_snapshot(snapshot)
+
+        with (
+            patch.object(self.site_service, "_save_records", side_effect=fail_save),
+            patch.object(self.nginx_service, "restore_snapshot", side_effect=check_restore),
+            self.assertRaises(StateError),
+        ):
+            self.site_service.remove_site(domain)
+
+        self.assertFalse(competing_process_is_blocked())
 
     def test_update_site_rewrites_config_and_state(self) -> None:
         self.site_service.create_site(
@@ -630,8 +776,8 @@ class SiteServiceIntegrationTestCase(unittest.TestCase):
 
         self.assertEqual(result, "api.example.com")
         self.assertEqual(commands[0], ["certbot", "renew", "--cert-name", "api.example.com"])
-        self.assertEqual(commands[1], ["nginx", "-t"])
-        self.assertEqual(commands[2], ["systemctl", "reload", "nginx"])
+        self.assertEqual(commands[1], self.nginx_test)
+        self.assertEqual(commands[2], self.nginx_reload)
 
     def test_get_logs_reads_error_log_file(self) -> None:
         log_path = self.config.log_dir / "api.example.com.error.log"
@@ -871,8 +1017,8 @@ class SiteServiceIntegrationTestCase(unittest.TestCase):
         self.assertIn(str(new_key_path), config_text)
         self.assertEqual(state_payload["sites"][0]["ssl_cert_path"], str(new_cert_path))
         self.assertEqual(state_payload["sites"][0]["ssl_key_path"], str(new_key_path))
-        self.assertIn(["nginx", "-t"], commands)
-        self.assertIn(["systemctl", "reload", "nginx"], commands)
+        self.assertIn(self.nginx_test, commands)
+        self.assertIn(self.nginx_reload, commands)
 
     def test_replace_manual_certificate_rejects_non_manual_site(self) -> None:
         self.site_service.create_site(
@@ -1237,10 +1383,16 @@ class SiteServiceIntegrationTestCase(unittest.TestCase):
                 self.nginx_service.restore_snapshot(snapshot)
         self.assertIn("Failed to restore Nginx snapshot for api.example.com", str(ctx.exception))
 
-    def test_reload_nginx_ignores_missing_pid_reload_error(self) -> None:
-        self.system.fail_commands[("systemctl", "reload", "nginx")] = "systemctl unavailable"
-        self.system.fail_commands[("nginx", "-s", "reload")] = 'nginx: [error] invalid PID number "" in "/opt/homebrew/var/run/nginx.pid"'
-        self.nginx_service.reload_nginx(validate_first=False)
+    def test_reload_nginx_reports_unavailable_pid(self) -> None:
+        self.system.fail_commands[tuple(self.nginx_reload)] = 'nginx: [error] invalid PID number "" in "/tmp/nginx.pid"'
+        with self.assertRaisesRegex(NginxConfigError, "Nginx is not running"):
+            self.site_service.reload_nginx()
+        self.assertEqual([entry["command"] for entry in self.system.commands], [self.nginx_test, self.nginx_reload])
+
+    def test_reload_nginx_propagates_other_pid_errors(self) -> None:
+        self.system.fail_commands[tuple(self.nginx_reload)] = 'nginx: [error] open() "/tmp/nginx.pid" failed (13: Permission denied)'
+        with self.assertRaisesRegex(NginxConfigError, "Nginx reload failed"):
+            self.site_service.reload_nginx()
 
 
 if __name__ == "__main__":
