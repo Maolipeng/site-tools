@@ -2,6 +2,8 @@
 
 `sitectl` 是一个轻量级 Linux 服务器站点管理 CLI，用于管理 Nginx 站点、Let's Encrypt 证书、手动证书、Node/PM2 应用，以及已有的本地反向代理或 systemd 服务。
 
+[项目官网](https://maolipeng.github.io/site-tools/)
+
 它适合这些场景：
 
 - 为域名生成 Nginx 配置

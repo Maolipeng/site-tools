@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="sitectl 是轻量级 Linux 站点管理 CLI，用于配置 Nginx、管理 HTTPS 证书、运行应用和巡检站点。">
+  <meta name="theme-color" content="#0f1113">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="sitectl · Linux 站点运维工具">
+  <meta property="og:description" content="在终端管理 Nginx、HTTPS 证书和站点应用。">
+  <link rel="canonical" href="https://maolipeng.github.io/site-tools/">
+  <link rel="icon" href="./favicon.png" type="image/png">
+  <link rel="stylesheet" href="./site.css">
+  <script src="./site.js" defer></script>
+  <title>sitectl · Linux 站点运维工具</title>
+</head>
+<body>
+  <a class="skip" href="#main">跳到主要内容</a>
+  <header class="site-header" id="top">
+    <div class="container nav-bar">
+      <a class="brand" href="#top" aria-label="sitectl 首页"><span class="brand-mark" aria-hidden="true">&gt;_</span>sitectl</a>
+      <nav aria-label="主要导航">
+        <a class="nav-link" href="#features">功能</a>
+        <a class="nav-link" href="#examples">示例</a>
+        <a class="nav-link" href="#install">安装</a>
+        <a class="nav-link nav-source" href="https://github.com/Maolipeng/site-tools">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" aria-labelledby="headline">
+      <div class="container opening">
+        <div class="intro">
+          <h1 id="headline">在终端管理你的站点</h1>
+          <p class="lead">用一个 Linux 命令行工具管理 Nginx、HTTPS 证书和应用。</p>
+          <div class="actions">
+            <a class="button primary" href="#install">查看安装方式</a>
+            <a class="button secondary" href="#examples">浏览部署示例</a>
+          </div>
+        </div>
+
+        <figure class="preview">
+          <figcaption class="panel-bar">
+            <span>反向代理预览</span>
+            <code>app.example.com</code>
+          </figcaption>
+          <div class="preview-grid">
+            <div class="preview-input">
+              <p class="panel-label">输入命令</p>
+              <pre class="terminal"><code><span class="tone-command">sitectl create</span> \
+  --domain app.example.com \
+  --type proxy \
+  --port 3000 \
+  --email ops@example.com \
+  <span class="tone-command">--dry-run</span></code></pre>
+            </div>
+            <div class="preview-output">
+              <p class="panel-label">输出节选</p>
+              <pre class="terminal"><code><span class="tone-output">DRY RUN: Create site app.example.com</span>
+- write Nginx config to /etc/nginx/sites-available/app.example.com
+- run nginx -t
+- reload Nginx
+- request or refresh Let's Encrypt certificate for app.example.com
+- update local state file /etc/sitectl/sites.json</code></pre>
+            </div>
+          </div>
+          <p class="panel-note"><code>--dry-run</code> 只预览计划，不修改配置或重载服务。</p>
+        </figure>
+      </div>
+    </section>
+
+    <aside class="environment" aria-label="运行环境">
+      <dl class="container">
+        <div><dt>部署环境</dt><dd>Linux 服务器</dd></div>
+        <div><dt>Python 版本</dt><dd>3.11+</dd></div>
+        <div><dt>基础组件</dt><dd>Nginx、Certbot、OpenSSL</dd></div>
+      </dl>
+    </aside>
+
+    <section class="section" id="features" aria-labelledby="features-title">
+      <div class="container">
+        <h2 id="features-title">同一个工具，管到日常运维</h2>
+        <div class="capabilities">
+          <article class="capability wide">
+            <h3>配置 Nginx 和 HTTPS</h3>
+            <p>生成站点配置，支持多域名和 IPv6。使用 Let’s Encrypt 申请、续期证书，也可接入手动证书。</p>
+            <pre class="sample"><code><span class="tone-output">server_name</span> app.example.com;
+<span class="tone-output">proxy_pass</span> http://127.0.0.1:3000;</code></pre>
+          </article>
+          <article class="capability">
+            <h3>管理应用进程</h3>
+            <p>用 PM2 部署 Node 应用，或管理已有的 systemd 服务。</p>
+            <code class="inline-sample">--type node / --type systemd</code>
+          </article>
+          <article class="capability">
+            <h3>检查站点和证书</h3>
+            <p>查看状态、日志和健康检查，提前发现证书到期。</p>
+            <code class="inline-sample">sitectl cert-warn --days 14</code>
+          </article>
+          <article class="capability wide">
+            <h3>预览和恢复变更</h3>
+            <p>应用前用 <code>--dry-run</code> 查看计划。通过历史备份回滚，也可以导出和导入站点配置。</p>
+            <pre class="sample"><code>sitectl history app.example.com
+sitectl rollback app.example.com --backup &lt;备份编号&gt;</code></pre>
+          </article>
+        </div>
+        <p class="integration">需要让 AI 助手执行巡检和变更预览？ <a class="link" href="https://github.com/Maolipeng/site-tools/tree/main/skills/sitectl-ops">查看 sitectl-ops Skill</a></p>
+      </div>
+    </section>
+
+    <section class="section examples-section" id="examples" aria-labelledby="examples-title">
+      <div class="container">
+        <h2 id="examples-title">按站点类型部署</h2>
+        <p class="section-lede">选择场景，替换示例中的域名、邮箱和服务参数，再运行预览。</p>
+        <div class="example-switcher">
+          <div class="example-tabs" aria-label="站点类型">
+            <a id="tab-proxy" href="#example-proxy">反向代理</a>
+            <a id="tab-node" href="#example-node">Node / PM2</a>
+            <a id="tab-static" href="#example-static">静态站点</a>
+            <a id="tab-systemd" href="#example-systemd">systemd</a>
+          </div>
+
+          <article class="example-panel" id="example-proxy">
+            <h3>接入已有服务</h3>
+            <p>将域名转发到已经监听本机 3000 端口的服务。</p>
+            <div class="command">
+              <div class="command-bar"><span>反向代理命令</span><button class="button secondary copy" data-copy="cmd-proxy" type="button" hidden>复制命令</button></div>
+              <pre class="terminal"><code id="cmd-proxy">sitectl create \
+  --domain app.example.com \
+  --type proxy --port 3000 \
+  --email ops@example.com --dry-run</code></pre>
+            </div>
+          </article>
+          <article class="example-panel" id="example-node">
+            <h3>用 PM2 运行 Node 应用</h3>
+            <p>指定含 <code>package.json</code> 的项目目录，安装依赖、按需构建，再由 PM2 启动应用。</p>
+            <div class="command">
+              <div class="command-bar"><span>Node 部署命令</span><button class="button secondary copy" data-copy="cmd-node" type="button" hidden>复制命令</button></div>
+              <pre class="terminal"><code id="cmd-node">sitectl create \
+  --domain app.example.com \
+  --type node --root /srv/app --port 3000 \
+  --pm2-name app-example \
+  --email ops@example.com --dry-run</code></pre>
+            </div>
+          </article>
+          <article class="example-panel" id="example-static">
+            <h3>发布静态文件</h3>
+            <p>指定已经存在的静态文件目录，由 Nginx 提供 HTML、CSS 和其他资源。</p>
+            <div class="command">
+              <div class="command-bar"><span>静态站点命令</span><button class="button secondary copy" data-copy="cmd-static" type="button" hidden>复制命令</button></div>
+              <pre class="terminal"><code id="cmd-static">sitectl create \
+  --domain www.example.com \
+  --type static --root /srv/www/example \
+  --email ops@example.com --dry-run</code></pre>
+            </div>
+          </article>
+          <article class="example-panel" id="example-systemd">
+            <h3>接入已有 systemd 服务</h3>
+            <p>绑定现有服务的名称和端口，再通过域名访问应用。</p>
+            <div class="command">
+              <div class="command-bar"><span>systemd 部署命令</span><button class="button secondary copy" data-copy="cmd-systemd" type="button" hidden>复制命令</button></div>
+              <pre class="terminal"><code id="cmd-systemd">sitectl create \
+  --domain api.example.com \
+  --type systemd --service-name my-api --port 8080 \
+  --email ops@example.com --dry-run</code></pre>
+            </div>
+          </article>
+        </div>
+        <p class="example-note">确认预览后，移除 <code>--dry-run</code> 执行。申请 Let’s Encrypt 证书前，请先把域名解析到服务器。</p>
+      </div>
+    </section>
+
+    <section class="section" id="install" aria-labelledby="install-title">
+      <div class="container">
+        <h2 id="install-title">在服务器上安装</h2>
+        <div class="install-grid">
+          <div>
+            <p class="section-lede">克隆仓库并运行安装脚本，默认会在项目目录创建 Python 虚拟环境。</p>
+            <p class="install-note">修改 Nginx 配置和重载服务需要相应权限。部署 Node 应用还需要 Node.js 和 PM2。</p>
+            <a class="link" href="https://github.com/Maolipeng/site-tools#安装">查看完整安装文档</a>
+          </div>
+          <div class="command install-command">
+            <div class="command-bar"><span>安装与自检</span><button class="button secondary copy" data-copy="cmd-install" type="button" hidden>复制命令</button></div>
+            <pre class="terminal"><code id="cmd-install">git clone https://github.com/Maolipeng/site-tools.git
+cd site-tools
+./install.sh
+./.venv/bin/sitectl doctor</code></pre>
+          </div>
+        </div>
+        <dl class="after-install">
+          <div><dt>检查依赖与配置</dt><dd><code>sitectl doctor</code></dd></div>
+          <div><dt>打开交互菜单</dt><dd><code>sitectl interactive</code></dd></div>
+          <div><dt>查看命令帮助</dt><dd><code>sitectl --help</code></dd></div>
+        </dl>
+        <p class="visually-hidden" id="copy-feedback" role="status"></p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-content">
+      <a class="brand" href="#top"><span class="brand-mark" aria-hidden="true">&gt;_</span>sitectl</a>
+      <nav aria-label="项目资源">
+        <a class="nav-link" href="https://github.com/Maolipeng/site-tools">GitHub</a>
+        <a class="nav-link" href="https://github.com/Maolipeng/site-tools#命令总览">命令文档</a>
+        <a class="nav-link" href="https://github.com/Maolipeng/site-tools/issues">问题反馈</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>
